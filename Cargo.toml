@@ -1,9 +1,9 @@
 [package]
-description = "ternary-kernel-launch - SuperInstance ecosystem crate"
+description = "CPU-side model of GPU kernel launch: grid sizes, a FIFO stream and events"
 repository = "https://github.com/SuperInstance/ternary-kernel-launch"
 name = "ternary-kernel-launch"
-version = "0.1.0"
-license = "MIT OR Apache-2.0"
+version = "0.2.0"
+license = "MIT"
 edition = "2021"
 
 [dependencies]

@@ -1,9 +1,9 @@
 # ternary-kernel-launch
 
-**The CPU-side launch infrastructure for dispatching ternary kernels to a GPU — without depending on one.**
+**A CPU-side model of the launch step for ternary GPU kernels. It runs nothing on a GPU.**
 
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ## Why This Exists
 
@@ -19,7 +19,7 @@ Ternary kernels have unique launch requirements. A 1024×1024 ternary matmul ope
 
 ```toml
 [dependencies]
-ternary-kernel-launch = "0.1"
+ternary-kernel-launch = "0.2"
 ```
 
 ```rust
@@ -30,15 +30,15 @@ let config = KernelConfig::new(256, 128)       // 256 blocks × 128 threads
     .with_shared_mem(8192)                      // 8 KB shared memory per block
     .with_name("ternary_matmul_4x4");           // symbolic name for profiling
 
-config.validate()?;  // checks: block_size ≤ 1024, grid > 0, etc.
+config.validate().unwrap();  // checks: block_size ≤ 1024, grid > 0, etc.
 println!("Total threads: {}", config.total_threads()); // 32768
 
 // Compute launch dimensions from data size
-let (grid, block) = LaunchParams::compute_1d(1_000_000, 256);
+let (grid, block) = LaunchParams::compute_1d(1_000_000, 256).unwrap();
 // grid = 3907, block = 256
 
 // Ternary-specific: packed trits (16 per u32)
-let (grid, block) = LaunchParams::compute_ternary_1d(1_000_000, 256);
+let (grid, block) = LaunchParams::compute_ternary_1d(1_000_000, 256).unwrap();
 // operates on (1_000_000 + 15) / 16 = 62500 words
 
 // Stream queue for ordered execution
@@ -63,12 +63,12 @@ let (seq, config) = LaunchBuilder::new(&stream)
     .block_size(256)
     .shared_mem(4096)
     .elements(16384)
-    .launch()?;
+    .launch().unwrap();
 ```
 
 ## Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │                   LaunchBuilder                       │
 │  (fluent API: name, block_size, elements, shared_mem)│
@@ -107,7 +107,7 @@ Encodes everything needed to dispatch one kernel:
 | `shared_mem_bytes` | u32 | Dynamic shared memory per block |
 | `name` | Option<String> | Symbolic name for profiling |
 
-```rust
+```text
 let config = KernelConfig::new(100, 256)
     .with_shared_mem(4096)
     .with_name("ternary_softmax");
@@ -118,23 +118,23 @@ config.validate()?; // validates constraints
 
 Computes launch dimensions from data sizes:
 
-```rust
+```text
 // Standard 1D
-let (grid, block) = LaunchParams::compute_1d(elements, preferred_block);
+let (grid, block) = LaunchParams::compute_1d(elements, preferred_block)?;
 
 // 2D (square-ish blocks)
-let params = LaunchParams::compute_2d(width, height, preferred_block);
+let params = LaunchParams::compute_2d(width, height, preferred_block)?;
 // params.grid_x, params.grid_y, params.block_x, params.block_y
 
 // Ternary-packed 1D (16 trits per u32)
-let (grid, block) = LaunchParams::compute_ternary_1d(trit_count, preferred_block);
+let (grid, block) = LaunchParams::compute_ternary_1d(trit_count, preferred_block)?;
 ```
 
 ### StreamQueue — Execution Ordering
 
 A FIFO queue that simulates GPU stream semantics:
 
-```rust
+```text
 let stream = StreamQueue::new(0);              // stream ID 0
 stream.enqueue(config1, payload_bytes_1);       // queued
 stream.enqueue(config2, payload_bytes_2);       // queued after config1
@@ -148,7 +148,7 @@ Kernels complete in the order they were enqueued. The `step()` method simulates 
 
 Record events and query whether all work up to that point has completed:
 
-```rust
+```text
 let ev = pool.record(seq_number, Some("name"));
 pool.is_completed(ev);           // Some(true) or Some(false)
 pool.wait_until(ev, timeout);    // spin-wait with deadline
@@ -158,7 +158,7 @@ pool.wait_until(ev, timeout);    // spin-wait with deadline
 
 Chain configuration and launch in one expression:
 
-```rust
+```text
 LaunchBuilder::new(&stream)
     .name("ternary_layer")
     .block_size(256)
@@ -171,7 +171,7 @@ LaunchBuilder::new(&stream)
 
 ### Core Types
 
-```rust
+```text
 struct KernelConfig {
     pub grid_size: u32,
     pub block_size: u32,
@@ -190,13 +190,13 @@ impl KernelConfig {
 
 ### Launch Parameters
 
-```rust
+```text
 struct LaunchParams;
 impl LaunchParams {
     const MAX_BLOCK_SIZE: u32 = 1024;
-    fn compute_1d(elements: u64, preferred_block: u32) -> (u32, u32);
-    fn compute_2d(width: u64, height: u64, preferred_block: u32) -> LaunchParams2d;
-    fn compute_ternary_1d(trit_count: u64, preferred_block: u32) -> (u32, u32);
+    fn compute_1d(elements: u64, preferred_block: u32) -> Result<(u32, u32), LaunchError>;
+    fn compute_2d(width: u64, height: u64, preferred_block: u32) -> Result<LaunchParams2d, LaunchError>;
+    fn compute_ternary_1d(trit_count: u64, preferred_block: u32) -> Result<(u32, u32), LaunchError>;
 }
 
 struct LaunchParams2d { pub grid_x: u32, pub grid_y: u32, pub block_x: u32, pub block_y: u32 }
@@ -204,7 +204,7 @@ struct LaunchParams2d { pub grid_x: u32, pub grid_y: u32, pub block_x: u32, pub 
 
 ### Stream and Events
 
-```rust
+```text
 struct StreamQueue { /* ... */ }
 impl StreamQueue {
     fn new(id: u32) -> Self;
@@ -213,12 +213,16 @@ impl StreamQueue {
     fn flush(&self, throughput_bps: u64) -> usize;
     fn pending_count(&self) -> usize;
     fn completed_count(&self) -> usize;
+    fn completed_counter(&self) -> Arc<AtomicU64>;
+    fn config_of(&self, seq: u64) -> Option<KernelConfig>;
+    fn duration_of(&self, seq: u64) -> Option<Duration>;
 }
 
 struct EventPool { /* ... */ }
 impl EventPool {
     fn new(stream_completed_seq: Arc<AtomicU64>) -> Self;
     fn record(&self, seq: u64, name: Option<String>) -> u64;
+    fn name_of(&self, event_id: u64) -> Option<String>;
     fn is_completed(&self, event_id: u64) -> Option<bool>;
     fn wait_until(&self, event_id: u64, timeout: Duration) -> bool;
 }
@@ -236,7 +240,7 @@ impl LaunchBuilder<'_> {
 
 ### Errors
 
-```rust
+```text
 enum LaunchError {
     InvalidConfig(String),
     QueueFull,
@@ -247,9 +251,10 @@ enum LaunchError {
 ## Real-World Example: Dispatching a Ternary Transformer Layer
 
 ```rust
+use ternary_kernel_launch::*;
+
 let stream = StreamQueue::new(0);
-let completed_seq = Arc::new(AtomicU64::new(0));
-let events = EventPool::new(completed_seq.clone());
+let events = EventPool::new(stream.completed_counter());
 
 // Layer 0: ternary attention
 let (seq0, _) = LaunchBuilder::new(&stream)
@@ -257,7 +262,7 @@ let (seq0, _) = LaunchBuilder::new(&stream)
     .block_size(256)
     .shared_mem(8192)
     .elements(65536)  // 64K packed trits
-    .launch()?;
+    .launch().unwrap();
 
 // Layer 1: ternary FFN (depends on layer 0)
 let (seq1, _) = LaunchBuilder::new(&stream)
@@ -265,14 +270,14 @@ let (seq1, _) = LaunchBuilder::new(&stream)
     .block_size(128)
     .shared_mem(4096)
     .elements(32768)
-    .launch()?;
+    .launch().unwrap();
 
 // Record a sync point after attention
 let sync_point = events.record(seq0, Some("post_attention".into()));
 
 // Simulate execution
 stream.flush(1_000_000_000);
-completed_seq.store(seq1 + 1, Ordering::SeqCst);
+assert_eq!(seq1, seq0 + 1);
 
 // Check if attention is done before proceeding
 if events.is_completed(sync_point) == Some(true) {
@@ -306,7 +311,7 @@ Together, these three crates form the CPU-side infrastructure for a complete ter
 ## Open Questions
 
 - **Multi-stream scheduling**: Current implementation uses a single stream. Real GPU workloads use multiple streams for concurrent execution. A multi-stream scheduler with cross-stream event dependencies would be the next step.
-- **Real GPU backend**: The simulation is faithful, but at some point you need `cudaLaunchKernel` or the ROCm equivalent. The design here is backend-agnostic — a real backend would implement the same traits.
+- **Real GPU backend**: It is a model, and at some point you need `cudaLaunchKernel` or the ROCm equivalent. The crate defines no traits, so a real backend would have to be written against these types.
 - **Kernel dependency graphs**: For models with non-sequential topology (residual connections, branching), a DAG-based scheduler would be more appropriate than FIFO streams.
 
 ## Testing
@@ -315,8 +320,8 @@ Together, these three crates form the CPU-side infrastructure for a complete ter
 cargo test
 ```
 
-94+ tests covering: config validation (total threads, zero block, zero grid, max block exceeded), launch params (1D exact/remainder/single/zero/max-clamp/large, 2D basic/small, ternary 1D basic/large), stream queue (enqueue/count, FIFO ordering, flush all, empty step, sequence preservation), events (record/check, unknown returns None, wait completion, wait timeout, pool len), builder (basic launch, single element, zero elements, bad block, max block, preserves FIFO), and stream+event integration.
+Tests cover: config validation (total threads, zero block, zero grid, max block exceeded), launch params (1D exact/remainder/single/zero/max-clamp/large, 2D basic/small, ternary 1D basic/large), stream queue (enqueue/count, FIFO ordering, flush all, empty step, sequence preservation), events (record/check, unknown returns None, wait completion, wait timeout, pool len), builder (basic launch, single element, zero elements, bad block, max block, preserves FIFO), and stream+event integration.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+MIT.
