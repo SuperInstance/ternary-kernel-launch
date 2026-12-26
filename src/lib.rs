@@ -633,7 +633,12 @@ mod tests {
     fn stream_preserves_fifo_order() {
         let s = StreamQueue::new(3);
         let seqs: Vec<u64> = (0..5)
-            .map(|i| s.enqueue(KernelConfig::new(i + 1, 32).with_name(format!("k{}", i)), 256))
+            .map(|i| {
+                s.enqueue(
+                    KernelConfig::new(i + 1, 32).with_name(format!("k{}", i)),
+                    256,
+                )
+            })
             .collect();
         s.flush(1_000_000_000);
         assert_eq!(s.completed_seqs(), seqs);
@@ -767,9 +772,21 @@ mod tests {
     #[test]
     fn builder_preserves_stream_fifo() {
         let s = StreamQueue::new(0);
-        LaunchBuilder::new(&s).name("a").elements(100).launch().unwrap();
-        LaunchBuilder::new(&s).name("b").elements(200).launch().unwrap();
-        LaunchBuilder::new(&s).name("c").elements(300).launch().unwrap();
+        LaunchBuilder::new(&s)
+            .name("a")
+            .elements(100)
+            .launch()
+            .unwrap();
+        LaunchBuilder::new(&s)
+            .name("b")
+            .elements(200)
+            .launch()
+            .unwrap();
+        LaunchBuilder::new(&s)
+            .name("c")
+            .elements(300)
+            .launch()
+            .unwrap();
         s.flush(1_000_000_000);
         let completed = s.completed.lock().unwrap();
         let names: Vec<&str> = completed
