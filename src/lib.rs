@@ -98,38 +98,56 @@ impl LaunchParams {
     /// Returns `(grid_size, block_size)` where `block_size` is clamped to
     /// `preferred_block` (or `MAX_BLOCK_SIZE` if larger), and `grid_size` is
     /// `ceil(elements / block_size)`.
-    pub fn compute_1d(elements: u64, preferred_block: u32) -> (u32, u32) {
-        let block = preferred_block.min(Self::MAX_BLOCK_SIZE).max(1);
-        let grid = ((elements + block as u64 - 1) / block as u64) as u32;
-        (grid.max(1), block)
+    pub fn compute_1d(elements: u64, preferred_block: u32) -> Result<(u32, u32), LaunchError> {
+        let block = Self::block(preferred_block)?;
+        Ok((Self::grid(elements, block)?, block))
+    }
+
+    fn block(preferred: u32) -> Result<u32, LaunchError> {
+        if preferred == 0 {
+            return Err(LaunchError::InvalidConfig("block size must be > 0".into()));
+        }
+        Ok(preferred.min(Self::MAX_BLOCK_SIZE))
+    }
+
+    /// Blocks needed for `elements`, at least 1.
+    fn grid(elements: u64, block: u32) -> Result<u32, LaunchError> {
+        u32::try_from(elements.div_ceil(u64::from(block)).max(1)).map_err(|_| {
+            LaunchError::InvalidConfig(format!(
+                "{elements} elements need more than u32::MAX blocks of {block}"
+            ))
+        })
     }
 
     /// Compute 2-D launch parameters.
     ///
     /// Distributes `width × height` elements across a 2-D grid, using a
     /// square-ish block (tx × ty) and computing grid dimensions accordingly.
-    pub fn compute_2d(width: u64, height: u64, preferred_block: u32) -> LaunchParams2d {
-        let block_1d = preferred_block.min(Self::MAX_BLOCK_SIZE).max(1);
+    pub fn compute_2d(
+        width: u64,
+        height: u64,
+        preferred_block: u32,
+    ) -> Result<LaunchParams2d, LaunchError> {
+        let block_1d = Self::block(preferred_block)?;
         let tx = (block_1d as f64).sqrt().floor() as u32;
-        let ty = block_1d / tx.max(1);
-        let grid_x = ((width + tx as u64 - 1) / tx as u64) as u32;
-        let grid_y = ((height + ty as u64 - 1) / ty as u64) as u32;
-        LaunchParams2d {
-            grid_x: grid_x.max(1),
-            grid_y: grid_y.max(1),
-            block_x: tx.max(1),
-            block_y: ty.max(1),
-        }
+        let ty = block_1d / tx;
+        Ok(LaunchParams2d {
+            grid_x: Self::grid(width, tx)?,
+            grid_y: Self::grid(height, ty)?,
+            block_x: tx,
+            block_y: ty,
+        })
     }
 
     /// Compute launch params for ternary-aligned data.
     ///
     /// Ternary values are packed so that each element occupies ~1.58 bits
     /// (log₂3).  Here we treat each group of 16 trits as one 32-bit word.
-    pub fn compute_ternary_1d(trit_count: u64, preferred_block: u32) -> (u32, u32) {
-        // 16 trits per u32 word
-        let words = (trit_count + 15) / 16;
-        Self::compute_1d(words, preferred_block)
+    pub fn compute_ternary_1d(
+        trit_count: u64,
+        preferred_block: u32,
+    ) -> Result<(u32, u32), LaunchError> {
+        Self::compute_1d(trit_count.div_ceil(16), preferred_block)
     }
 }
 
@@ -146,8 +164,8 @@ impl LaunchParams2d {
     pub fn total_blocks(&self) -> u64 {
         self.grid_x as u64 * self.grid_y as u64
     }
-    pub fn total_threads(&self) -> u64 {
-        self.total_blocks() * self.block_x as u64 * self.block_y as u64
+    pub fn total_threads(&self) -> u128 {
+        u128::from(self.total_blocks()) * u128::from(self.block_x) * u128::from(self.block_y)
     }
 }
 
@@ -166,6 +184,7 @@ pub struct StreamQueue {
     queue: Arc<Mutex<VecDeque<QueuedKernel>>>,
     completed: Arc<Mutex<Vec<CompletedKernel>>>,
     next_seq: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +209,7 @@ impl StreamQueue {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             completed: Arc::new(Mutex::new(Vec::new())),
             next_seq: Arc::new(AtomicU64::new(0)),
+            done: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -202,8 +222,9 @@ impl StreamQueue {
     ///
     /// Returns the sequence number assigned to this launch.
     pub fn enqueue(&self, config: KernelConfig, payload_size: u64) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let mut q = self.queue.lock().unwrap();
+        // Numbered under the lock, so queue order is sequence order.
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         q.push_back(QueuedKernel {
             seq,
             config,
@@ -223,19 +244,43 @@ impl StreamQueue {
     /// defaults to 1 GiB/s (simulated).  Returns the sequence number of the
     /// completed kernel, or `None` if the queue was empty.
     pub fn step(&self, throughput_bps: u64) -> Option<u64> {
-        let qk = self.queue.lock().unwrap().pop_front()?;
-        let duration = if throughput_bps == 0 {
-            Duration::from_micros(1)
-        } else {
-            Duration::from_nanos((qk.payload_size * 1_000_000_000 / throughput_bps.max(1)).max(1))
-        };
+        if throughput_bps == 0 {
+            return None;
+        }
+        // Held to the end, so kernels finish in sequence order.
+        let mut queue = self.queue.lock().unwrap();
+        let qk = queue.pop_front()?;
+        let nanos = u128::from(qk.payload_size) * 1_000_000_000 / u128::from(throughput_bps);
+        let duration = Duration::from_nanos(u64::try_from(nanos.max(1)).unwrap_or(u64::MAX));
         let seq = qk.seq;
         self.completed.lock().unwrap().push(CompletedKernel {
             seq,
             config: qk.config,
             duration,
         });
+        self.done.store(seq + 1, Ordering::SeqCst);
         Some(seq)
+    }
+
+    /// The number of kernels completed, kept up to date by [`Self::step`].
+    /// Give it to [`EventPool::new`].
+    pub fn completed_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.done)
+    }
+
+    /// The configuration of a completed kernel.
+    pub fn config_of(&self, seq: u64) -> Option<KernelConfig> {
+        let completed = self.completed.lock().unwrap();
+        completed
+            .iter()
+            .find(|c| c.seq == seq)
+            .map(|c| c.config.clone())
+    }
+
+    /// The simulated run time of a completed kernel.
+    pub fn duration_of(&self, seq: u64) -> Option<Duration> {
+        let completed = self.completed.lock().unwrap();
+        completed.iter().find(|c| c.seq == seq).map(|c| c.duration)
     }
 
     /// Drain all pending kernels (simulate full execution).
@@ -312,25 +357,32 @@ impl EventPool {
         let events = self.events.lock().unwrap();
         let ev = events.iter().find(|e| e.id == event_id)?;
         let done_seq = self.stream_completed_seq.load(Ordering::SeqCst);
-        Some(done_seq >= ev.recorded_seq + 1)
+        Some(done_seq > ev.recorded_seq)
     }
 
     /// Wait (spin) until event completes, with timeout.
     ///
     /// Returns `true` if the event completed before the timeout.
     pub fn wait_until(&self, event_id: u64, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        // `None` means too far off to represent: wait without a deadline.
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             match self.is_completed(event_id) {
                 Some(true) => return true,
-                Some(false) | None => {
-                    if Instant::now() >= deadline {
-                        return false;
-                    }
-                    std::thread::yield_now();
-                }
+                None => return false,
+                Some(false) => {}
             }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
+            std::thread::yield_now();
         }
+    }
+
+    /// The name given when the event was recorded.
+    pub fn name_of(&self, event_id: u64) -> Option<String> {
+        let events = self.events.lock().unwrap();
+        events.iter().find(|e| e.id == event_id)?.name.clone()
     }
 
     /// Number of events in the pool.
@@ -355,7 +407,7 @@ pub struct LaunchBuilder<'a> {
     block_size: u32,
     shared_mem: u32,
     elements: u64,
-    payload_size: u64,
+    payload_size: Option<u64>,
 }
 
 impl<'a> LaunchBuilder<'a> {
@@ -367,7 +419,7 @@ impl<'a> LaunchBuilder<'a> {
             block_size: 256,
             shared_mem: 0,
             elements: 0,
-            payload_size: 0,
+            payload_size: None,
         }
     }
 
@@ -392,20 +444,19 @@ impl<'a> LaunchBuilder<'a> {
     /// Set number of data elements (used to compute grid).
     pub fn elements(mut self, n: u64) -> Self {
         self.elements = n;
-        self.payload_size = n * std::mem::size_of::<f32>() as u64;
         self
     }
 
     /// Override payload size (bytes transferred).
     pub fn payload_size(mut self, bytes: u64) -> Self {
-        self.payload_size = bytes;
+        self.payload_size = Some(bytes);
         self
     }
 
     /// Build the `KernelConfig` without enqueuing.
-    pub fn build_config(&self) -> KernelConfig {
+    pub fn build_config(&self) -> Result<KernelConfig, LaunchError> {
         let (grid, block) = if self.elements > 0 {
-            LaunchParams::compute_1d(self.elements, self.block_size)
+            LaunchParams::compute_1d(self.elements, self.block_size)?
         } else {
             (1, self.block_size)
         };
@@ -413,16 +464,24 @@ impl<'a> LaunchBuilder<'a> {
         if let Some(ref n) = self.name {
             cfg = cfg.with_name(n);
         }
-        cfg
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Build, validate, and enqueue onto the stream.
     ///
     /// Returns `(seq, KernelConfig)` on success.
     pub fn launch(self) -> Result<(u64, KernelConfig), LaunchError> {
-        let cfg = self.build_config();
-        cfg.validate()?;
-        let seq = self.stream.enqueue(cfg.clone(), self.payload_size);
+        let cfg = self.build_config()?;
+        // Without an explicit size, four bytes per element.
+        let payload = match self.payload_size {
+            Some(bytes) => bytes,
+            None => self
+                .elements
+                .checked_mul(std::mem::size_of::<f32>() as u64)
+                .ok_or_else(|| LaunchError::InvalidConfig("payload size overflows".into()))?,
+        };
+        let seq = self.stream.enqueue(cfg.clone(), payload);
         Ok((seq, cfg))
     }
 }
@@ -513,21 +572,21 @@ mod tests {
 
     #[test]
     fn launch_1d_exact_division() {
-        let (grid, block) = LaunchParams::compute_1d(1024, 256);
+        let (grid, block) = LaunchParams::compute_1d(1024, 256).unwrap();
         assert_eq!(grid, 4);
         assert_eq!(block, 256);
     }
 
     #[test]
     fn launch_1d_remainder() {
-        let (grid, block) = LaunchParams::compute_1d(1000, 256);
+        let (grid, block) = LaunchParams::compute_1d(1000, 256).unwrap();
         assert_eq!(grid, 4); // ceil(1000/256) = 4
         assert_eq!(block, 256);
     }
 
     #[test]
     fn launch_1d_single_element() {
-        let (grid, block) = LaunchParams::compute_1d(1, 256);
+        let (grid, block) = LaunchParams::compute_1d(1, 256).unwrap();
         assert_eq!(grid, 1);
         assert_eq!(block, 256);
     }
@@ -535,29 +594,29 @@ mod tests {
     #[test]
     fn launch_1d_zero_elements() {
         // Should still produce at least 1 grid
-        let (grid, _) = LaunchParams::compute_1d(0, 256);
+        let (grid, _) = LaunchParams::compute_1d(0, 256).unwrap();
         assert_eq!(grid, 1);
     }
 
     #[test]
     fn launch_1d_max_block_clamp() {
-        let (grid, block) = LaunchParams::compute_1d(2048, 4096);
+        let (grid, block) = LaunchParams::compute_1d(2048, 4096).unwrap();
         assert_eq!(block, 1024);
         assert_eq!(grid, 2);
     }
 
     #[test]
     fn launch_1d_large_count() {
-        let (grid, block) = LaunchParams::compute_1d(1_000_000, 256);
+        let (grid, block) = LaunchParams::compute_1d(1_000_000, 256).unwrap();
         assert_eq!(block, 256);
-        assert_eq!(grid, (1_000_000 + 255) / 256);
+        assert_eq!(grid, 1_000_000_u32.div_ceil(256));
     }
 
     // ---- LaunchParams 2-D ----
 
     #[test]
     fn launch_2d_basic() {
-        let p = LaunchParams::compute_2d(1024, 1024, 256);
+        let p = LaunchParams::compute_2d(1024, 1024, 256).unwrap();
         assert!(p.block_x * p.block_y <= 256);
         assert!(p.grid_x >= 1);
         assert!(p.grid_y >= 1);
@@ -566,7 +625,7 @@ mod tests {
 
     #[test]
     fn launch_2d_small() {
-        let p = LaunchParams::compute_2d(1, 1, 64);
+        let p = LaunchParams::compute_2d(1, 1, 64).unwrap();
         assert_eq!(p.grid_x, 1);
         assert_eq!(p.grid_y, 1);
     }
@@ -576,14 +635,14 @@ mod tests {
     #[test]
     fn launch_ternary_1d_basic() {
         // 16 trits = 1 word → 1 grid
-        let (grid, block) = LaunchParams::compute_ternary_1d(16, 256);
+        let (grid, block) = LaunchParams::compute_ternary_1d(16, 256).unwrap();
         assert_eq!(grid, 1);
         assert_eq!(block, 256);
     }
 
     #[test]
     fn launch_ternary_1d_large() {
-        let (grid, block) = LaunchParams::compute_ternary_1d(1_000_000, 256);
+        let (grid, _) = LaunchParams::compute_ternary_1d(1_000_000, 256).unwrap();
         let expected_words = (1_000_000 + 15) / 16;
         assert_eq!(grid, ((expected_words + 255) / 256) as u32);
     }
@@ -633,7 +692,12 @@ mod tests {
     fn stream_preserves_fifo_order() {
         let s = StreamQueue::new(3);
         let seqs: Vec<u64> = (0..5)
-            .map(|i| s.enqueue(KernelConfig::new(i + 1, 32).with_name(format!("k{}", i)), 256))
+            .map(|i| {
+                s.enqueue(
+                    KernelConfig::new(i + 1, 32).with_name(format!("k{}", i)),
+                    256,
+                )
+            })
             .collect();
         s.flush(1_000_000_000);
         assert_eq!(s.completed_seqs(), seqs);
@@ -767,9 +831,21 @@ mod tests {
     #[test]
     fn builder_preserves_stream_fifo() {
         let s = StreamQueue::new(0);
-        LaunchBuilder::new(&s).name("a").elements(100).launch().unwrap();
-        LaunchBuilder::new(&s).name("b").elements(200).launch().unwrap();
-        LaunchBuilder::new(&s).name("c").elements(300).launch().unwrap();
+        LaunchBuilder::new(&s)
+            .name("a")
+            .elements(100)
+            .launch()
+            .unwrap();
+        LaunchBuilder::new(&s)
+            .name("b")
+            .elements(200)
+            .launch()
+            .unwrap();
+        LaunchBuilder::new(&s)
+            .name("c")
+            .elements(300)
+            .launch()
+            .unwrap();
         s.flush(1_000_000_000);
         let completed = s.completed.lock().unwrap();
         let names: Vec<&str> = completed
@@ -805,3 +881,7 @@ mod tests {
         assert_eq!(pool.is_completed(ev), Some(true));
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
